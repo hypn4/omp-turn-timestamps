@@ -1,10 +1,6 @@
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { type Timing, type ToolDisplayOptions } from "./format";
-import {
-	installToolCardTimingPatch,
-	setToolCardTiming,
-	type ToolExecutionConstructor,
-} from "./tool-card";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { Timing, ToolDisplayOptions } from "./format";
+import { TimingCards } from "./tool-card";
 
 const PLUGIN_NAME = "omp-turn-timestamps";
 const TURN_RECORD_TYPE = "omp-turn-timestamps.turn";
@@ -29,18 +25,8 @@ type SettingsLoader = (cwd: string) => Promise<TimingSettings>;
 interface ActiveTurn {
 	turnIndex: number;
 	startedAtMs: number;
-	expectedToolResults: number;
-	completedToolResults: number;
-	displayToolCallId?: string;
-	displayCompletedAtMs?: number;
-	settings: TimingSettings;
-	settingsReady: Promise<TimingSettings>;
-}
-
-interface ToolStart {
-	toolName: string;
-	startedAtMs: number;
-	turnIndex: number;
+	lastResult?: { id: string; at: number };
+	settings: Promise<TimingSettings>;
 }
 
 interface TurnTimestampDetails {
@@ -108,18 +94,6 @@ function timingDetails(
 	};
 }
 
-function countToolCalls(message: unknown): number {
-	if (typeof message !== "object" || message === null) return 0;
-	const candidate = message as { role?: unknown; content?: unknown };
-	if (candidate.role !== "assistant" || !Array.isArray(candidate.content)) return 0;
-	return candidate.content.filter(
-		block =>
-			typeof block === "object" &&
-			block !== null &&
-			(block as { type?: unknown }).type === "toolCall",
-	).length;
-}
-
 function timingFromDetails(details: unknown): Timing | undefined {
 	if (typeof details !== "object" || details === null) return undefined;
 	const candidate = details as { startedAt?: unknown; completedAt?: unknown };
@@ -130,7 +104,7 @@ function timingFromDetails(details: unknown): Timing | undefined {
 	return { startedAtMs, completedAtMs };
 }
 
-function hydrateToolCardTimings(entries: readonly unknown[]): void {
+function hydrateToolCardTimings(entries: readonly unknown[], cards: TimingCards): void {
 	for (const entry of entries) {
 		if (typeof entry !== "object" || entry === null) continue;
 		const candidate = entry as { type?: unknown; customType?: unknown; data?: unknown };
@@ -141,7 +115,7 @@ function hydrateToolCardTimings(entries: readonly unknown[]): void {
 			const details = candidate.data as { toolCallId?: unknown; toolDisplay?: unknown };
 			const timing = timingFromDetails(candidate.data);
 			if (typeof details.toolCallId !== "string" || !timing) continue;
-			setToolCardTiming(details.toolCallId, {
+			cards.set(details.toolCallId, {
 				tool: timing,
 				toolDisplay: toolDisplayFromUnknown(details.toolDisplay),
 			});
@@ -153,7 +127,7 @@ function hydrateToolCardTimings(entries: readonly unknown[]): void {
 			const details = candidate.data as { displayToolCallId?: unknown };
 			const timing = timingFromDetails(candidate.data);
 			if (typeof details.displayToolCallId !== "string" || !timing) continue;
-			setToolCardTiming(details.displayToolCallId, { turn: timing });
+			cards.set(details.displayToolCallId, { turn: timing });
 		}
 	}
 }
@@ -161,21 +135,12 @@ function hydrateToolCardTimings(entries: readonly unknown[]): void {
 function createExtension(loadSettings: SettingsLoader) {
 	return function turnTimestamps(pi: ExtensionAPI) {
 		let activeTurn: ActiveTurn | undefined;
-		const toolStarts = new Map<string, ToolStart>();
+		const toolStarts = new Map<string, number>();
+		const cards = new TimingCards();
 		let cachedSettings = DEFAULT_SETTINGS;
 
 		pi.setLabel("Turn timestamps");
-
-		try {
-			installToolCardTimingPatch(
-				pi.pi.ToolExecutionComponent as unknown as ToolExecutionConstructor,
-			);
-		} catch (error) {
-			pi.logger.warn("Failed to install tool-card timing renderer", {
-				extension: PLUGIN_NAME,
-				error: String(error),
-			});
-		}
+		pi.registerTranscriptPresenter(cards.present);
 
 		const refreshSettings = async (cwd: string): Promise<TimingSettings> => {
 			try {
@@ -189,107 +154,73 @@ function createExtension(loadSettings: SettingsLoader) {
 			return cachedSettings;
 		};
 
-		const restoreCardTimings = async (
-			_event: unknown,
-			ctx: { cwd: string; sessionManager: { getBranch(): readonly unknown[] } },
-		) => {
-			hydrateToolCardTimings(ctx.sessionManager.getBranch());
+		const restoreCardTimings = async (_event: unknown, ctx: ExtensionContext) => {
+			activeTurn = undefined;
+			toolStarts.clear();
+			const changed = new Set(cards.byId.keys());
+			cards.byId.clear();
+			hydrateToolCardTimings(ctx.sessionManager.getBranch(), cards);
+			for (const id of cards.byId.keys()) changed.add(id);
+			if (changed.size) ctx.ui.refreshTranscript([...changed]);
 			await refreshSettings(ctx.cwd);
 		};
 
 		pi.on("session_start", restoreCardTimings);
 		pi.on("session_switch", restoreCardTimings);
 		pi.on("session_branch", restoreCardTimings);
+		pi.on("session_tree", restoreCardTimings);
 
 		pi.on("turn_start", (event, ctx) => {
-			const turn: ActiveTurn = {
+			activeTurn = {
 				turnIndex: event.turnIndex,
 				startedAtMs: event.timestamp,
-				expectedToolResults: 0,
-				completedToolResults: 0,
-				settings: cachedSettings,
-				settingsReady: refreshSettings(ctx.cwd),
+				settings: refreshSettings(ctx.cwd),
 			};
-			activeTurn = turn;
 			toolStarts.clear();
-			void turn.settingsReady.then(settings => {
-				if (activeTurn === turn) turn.settings = settings;
-			});
 		});
 
-		pi.on("message_end", async event => {
-			if (!activeTurn) return;
-			const expected = countToolCalls(event.message);
-			if (expected > 0) activeTurn.expectedToolResults = expected;
+		pi.on("tool_call", event => {
+			if (activeTurn && !event.parentToolCallId) toolStarts.set(event.toolCallId, Date.now());
 		});
 
-		pi.on("tool_call", async event => {
+		pi.on("tool_result", async (event, ctx) => {
 			const turn = activeTurn;
-			if (!turn) return;
-			toolStarts.set(event.toolCallId, {
-				toolName: event.toolName,
-				startedAtMs: Date.now(),
-				turnIndex: turn.turnIndex,
-			});
-		});
-
-		pi.on("tool_result", async event => {
-			const turn = activeTurn;
-			if (!turn) return;
-
-			turn.settings = await turn.settingsReady;
+			if (!turn || event.parentToolCallId) return;
 			const completedAtMs = Date.now();
-			turn.completedToolResults++;
-
-			const start = toolStarts.get(event.toolCallId);
+			turn.lastResult = { id: event.toolCallId, at: completedAtMs };
+			const startedAtMs = toolStarts.get(event.toolCallId);
 			toolStarts.delete(event.toolCallId);
-			if (turn.settings.showToolTiming && start) {
-				const timing: Timing = {
-					startedAtMs: start.startedAtMs,
-					completedAtMs,
-				};
-				const display = toolDisplayOptions(turn.settings);
-				const details: ToolTimestampDetails = {
-					...timingDetails(start.turnIndex, timing),
-					toolCallId: event.toolCallId,
-					toolName: start.toolName,
-					isError: event.isError,
-					toolDisplay: display,
-				};
-				pi.appendEntry(TOOL_RECORD_TYPE, details);
-				setToolCardTiming(event.toolCallId, { tool: timing, toolDisplay: display });
-			}
-
-			const isLastToolResult =
-				turn.expectedToolResults > 0 &&
-				turn.completedToolResults >= turn.expectedToolResults;
-			if (turn.settings.showTurnTiming && isLastToolResult) {
-				const timing: Timing = {
-					startedAtMs: turn.startedAtMs,
-					completedAtMs,
-				};
-				turn.displayToolCallId = event.toolCallId;
-				turn.displayCompletedAtMs = completedAtMs;
-				setToolCardTiming(event.toolCallId, { turn: timing });
-			}
+			const settings = await turn.settings;
+			if (!settings.showToolTiming || startedAtMs === undefined) return;
+			const timing = { startedAtMs, completedAtMs };
+			const display = toolDisplayOptions(settings);
+			const details: ToolTimestampDetails = {
+				...timingDetails(turn.turnIndex, timing),
+				toolCallId: event.toolCallId,
+				toolName: event.toolName,
+				isError: event.isError,
+				toolDisplay: display,
+			};
+			pi.appendEntry(TOOL_RECORD_TYPE, details);
+			cards.set(event.toolCallId, { tool: timing, toolDisplay: display });
+			ctx.ui.refreshTranscript([event.toolCallId]);
 		});
 
-		pi.on("turn_end", async event => {
+		pi.on("turn_end", async (event, ctx) => {
 			const turn = activeTurn;
 			if (!turn || turn.turnIndex !== event.turnIndex) return;
-			turn.settings = await turn.settingsReady;
-			const timing: Timing = {
-				startedAtMs: turn.startedAtMs,
-				completedAtMs: turn.displayCompletedAtMs ?? Date.now(),
-			};
-			const details = timingDetails(turn.turnIndex, timing, turn.displayToolCallId);
-			pi.appendEntry(TURN_RECORD_TYPE, details);
-
-
+			const endedAt = Date.now();
+			const settings = await turn.settings;
+			const last = settings.showTurnTiming ? turn.lastResult : undefined;
+			const timing = { startedAtMs: turn.startedAtMs, completedAtMs: last?.at ?? endedAt };
+			pi.appendEntry(TURN_RECORD_TYPE, timingDetails(turn.turnIndex, timing, last?.id));
+			if (last) {
+				cards.set(last.id, { turn: timing });
+				ctx.ui.refreshTranscript([last.id]);
+			}
 			activeTurn = undefined;
 			toolStarts.clear();
 		});
-
 	};
 }
 

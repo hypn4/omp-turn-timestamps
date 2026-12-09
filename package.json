@@ -1,7 +1,7 @@
 {
   "name": "omp-turn-timestamps",
-  "version": "0.4.2",
-  "description": "Native Oh My Pi plugin that adds adaptive per-turn and configurable per-tool timestamps to existing tool cards, with metadata-only timing for turns that have no tool card.",
+  "version": "0.5.0",
+  "description": "Show per-turn and optional per-tool timestamps in OMP's compact tool summaries without changing model context.",
   "license": "MIT",
   "type": "module",
   "repository": {

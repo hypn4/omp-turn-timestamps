@@ -1,363 +1,98 @@
 import { describe, expect, test } from "bun:test";
-import {
-	createTurnTimestampsExtension,
-	type TimingSettings,
-} from "./index";
-import {
-	clearToolCardTimingsForTests,
-	getToolCardTimingForTests,
-} from "./tool-card";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { createTurnTimestampsExtension, type TimingSettings } from "./index";
 
-type Handler = (event: any, context?: any) => Promise<any> | any;
+type Presenter = Parameters<ExtensionAPI["registerTranscriptPresenter"]>[0];
+const start = new Date(2026, 9, 3, 21, 47, 12).getTime();
+const iso = (ms: number) => new Date(ms).toISOString();
+const tool = (id: string) => ({ type: "toolCall" as const, id, toolName: "bash", args: {}, isPartial: false, isError: false });
 
-function createHarness(settings: Partial<TimingSettings> = {}) {
-	const handlers = new Map<string, Handler>();
-	const sent: Array<{ message: any; options: any }> = [];
-	const entries: Array<{ customType: string; data: any }> = [];
-	const warnings: unknown[] = [];
-	const resolvedSettings: TimingSettings = {
-		showTurnTiming: settings.showTurnTiming ?? true,
-		showToolTiming: settings.showToolTiming ?? false,
-		showToolMilliseconds: settings.showToolMilliseconds ?? true,
-		showToolDuration: settings.showToolDuration ?? false,
-	};
-
+function harness(settings: Partial<TimingSettings> = {}) {
+	const handlers = new Map<string, (event: unknown, context: typeof ctx) => unknown>();
+	const entries: { customType: string; data: unknown }[] = [];
+	const refreshes: string[][] = [];
+	let branch: readonly unknown[] = [];
+	const ctx = { cwd: "/tmp", sessionManager: { getBranch: () => branch }, ui: { refreshTranscript: (ids: string[]) => refreshes.push(ids) } };
+	let present: Presenter = () => undefined;
 	const pi = {
-		setLabel: () => {},
-		pi: { ToolExecutionComponent: undefined },
-		on: (event: string, handler: Handler) => handlers.set(event, handler),
-		sendMessage: (message: any, options: any) => sent.push({ message, options }),
-		appendEntry: (customType: string, data: any) => entries.push({ customType, data }),
-		logger: {
-			warn: (...args: unknown[]) => warnings.push(args),
-		},
+		setLabel() {}, logger: { warn() {} },
+		on: handlers.set.bind(handlers),
+		registerTranscriptPresenter(fn: Presenter) { present = fn; },
+		appendEntry(customType: string, data: unknown) { entries.push({ customType, data }); },
 	};
-
-	createTurnTimestampsExtension(async () => resolvedSettings)(
-		pi as Parameters<ReturnType<typeof createTurnTimestampsExtension>>[0],
-	);
-
-	return { handlers, sent, entries, warnings };
-}
-
-const ctx = { cwd: "/tmp", mode: "rpc" };
-
-function assistantWithTools(...ids: string[]) {
+	// The host owns ExtensionAPI; tests supply just the callbacks this extension consumes.
+	const api = pi as unknown as ExtensionAPI;
+	createTurnTimestampsExtension(async () => ({ showTurnTiming: true, showToolTiming: false, showToolMilliseconds: true, showToolDuration: false, ...settings }))(api);
+	const fire = (type: string, event = {}) => handlers.get(type)?.({ type, ...event }, ctx);
 	return {
-		role: "assistant",
-		content: ids.map(id => ({ type: "toolCall", id, name: "bash", arguments: {} })),
-		stopReason: "toolUse",
+		entries, refreshes, fire,
+		present: (block: Parameters<Presenter>[0]) => present(block),
+		start: () => fire("turn_start", { turnIndex: 1, timestamp: start }),
+		end: () => fire("turn_end", { turnIndex: 1, toolResults: [] }),
+		call: (toolCallId: string, parentToolCallId?: string) => fire("tool_call", { toolCallId, toolName: "bash", parentToolCallId }),
+		result: (toolCallId: string, parentToolCallId?: string) => fire("tool_result", { toolCallId, toolName: "bash", isError: false, parentToolCallId }),
+		restore: (event: string, records: readonly unknown[]) => { branch = records; return fire(event); },
 	};
 }
 
-describe("turn timestamps extension", () => {
-	test("stores tool and turn timing for the existing tool card", async () => {
-		clearToolCardTimingsForTests();
+describe("turn timestamps", () => {
+	test("presents the last completed top-level call, preserving each tool's own timing", async () => {
+		const h = harness({ showToolTiming: true });
 		const originalNow = Date.now;
-		const start = new Date(2026, 9, 3, 21, 47, 12, 0).getTime();
 		let now = start;
 		Date.now = () => now;
-
 		try {
-			const { handlers, sent, entries } = createHarness({ showToolTiming: true });
-			await handlers.get("turn_start")?.({ type: "turn_start", turnIndex: 3, timestamp: start }, ctx);
-			await handlers.get("message_end")?.(
-				{ type: "message_end", message: assistantWithTools("call-1") },
-				ctx,
-			);
-
-			now = start + 103;
-			await handlers.get("tool_call")?.(
-				{ type: "tool_call", toolCallId: "call-1", toolName: "bash", input: {} },
-				ctx,
-			);
-
-			now = start + 792;
-			await handlers.get("tool_result")?.(
-				{
-					type: "tool_result",
-					toolCallId: "call-1",
-					toolName: "bash",
-					input: {},
-					content: [{ type: "text", text: "output" }],
-					isError: false,
-				},
-				ctx,
-			);
-
-			expect(getToolCardTimingForTests("call-1")).toEqual({
-				tool: { startedAtMs: start + 103, completedAtMs: start + 792 },
-				turn: { startedAtMs: start, completedAtMs: start + 792 },
-				toolDisplay: { showMilliseconds: true, showDuration: false },
-			});
-
-			now = start + 800;
-			await handlers.get("turn_end")?.(
-				{ type: "turn_end", turnIndex: 3, message: {}, toolResults: [] },
-				ctx,
-			);
-
-			expect(getToolCardTimingForTests("call-1")?.turn).toEqual({
-				startedAtMs: start,
-				completedAtMs: start + 792,
-			});
-			expect(sent).toHaveLength(0);
-			expect(entries.map(entry => entry.customType)).toEqual([
-				"omp-turn-timestamps.tool",
-				"omp-turn-timestamps.turn",
-			]);
-			expect(entries[1]?.data.displayToolCallId).toBe("call-1");
-		} finally {
-			Date.now = originalNow;
-		}
-	});
-
-	test("puts the turn timing on the last completed tool card", async () => {
-		clearToolCardTimingsForTests();
-		const originalNow = Date.now;
-		const start = new Date(2026, 9, 3, 21, 50, 0).getTime();
-		let now = start;
-		Date.now = () => now;
-
-		try {
-			const { handlers } = createHarness({ showToolTiming: true });
-			await handlers.get("turn_start")?.({ type: "turn_start", turnIndex: 1, timestamp: start }, ctx);
-			await handlers.get("message_end")?.(
-				{ type: "message_end", message: assistantWithTools("call-a", "call-b") },
-				ctx,
-			);
-
-			now += 10;
-			await handlers.get("tool_call")?.({ type: "tool_call", toolCallId: "call-a", toolName: "read", input: {} }, ctx);
-			now += 10;
-			await handlers.get("tool_call")?.({ type: "tool_call", toolCallId: "call-b", toolName: "grep", input: {} }, ctx);
-
-			now += 30;
-			await handlers.get("tool_result")?.({
-				type: "tool_result",
-				toolCallId: "call-a",
-				toolName: "read",
-				input: {},
-				content: [],
-				isError: false,
-			});
-			expect(getToolCardTimingForTests("call-a")?.tool).toEqual({
-				startedAtMs: start + 10,
-				completedAtMs: start + 50,
-			});
-			expect(getToolCardTimingForTests("call-a")?.turn).toBeUndefined();
-
+			await h.start();
+			await h.call("a");
 			now += 50;
-			await handlers.get("tool_result")?.({
-				type: "tool_result",
-				toolCallId: "call-b",
-				toolName: "grep",
-				input: {},
-				content: [],
-				isError: false,
-			});
-			expect(getToolCardTimingForTests("call-b")?.tool).toEqual({
-				startedAtMs: start + 20,
-				completedAtMs: start + 100,
-			});
-			expect(getToolCardTimingForTests("call-b")?.turn).toEqual({
-				startedAtMs: start,
-				completedAtMs: start + 100,
-			});
-		} finally {
-			Date.now = originalNow;
-		}
-	});
-
-	test("keeps per-tool timing disabled by default while attaching turn timing", async () => {
-		clearToolCardTimingsForTests();
-		const originalNow = Date.now;
-		const start = new Date(2026, 9, 3, 22, 0, 0).getTime();
-		let now = start;
-		Date.now = () => now;
-
-		try {
-			const { handlers, entries } = createHarness();
-			await handlers.get("turn_start")?.({ type: "turn_start", turnIndex: 0, timestamp: start }, ctx);
-			await handlers.get("message_end")?.(
-				{ type: "message_end", message: assistantWithTools("call") },
-				ctx,
-			);
-			await handlers.get("tool_call")?.({ type: "tool_call", toolCallId: "call", toolName: "bash", input: {} }, ctx);
-			now += 1_500;
-			await handlers.get("tool_result")?.({
-				type: "tool_result",
-				toolCallId: "call",
-				toolName: "bash",
-				input: {},
-				content: [],
-				isError: false,
-			});
-
-			const timing = getToolCardTimingForTests("call");
-			expect(timing?.tool).toBeUndefined();
-			expect(timing?.turn).toEqual({
-				startedAtMs: start,
-				completedAtMs: start + 1_500,
-			});
-			expect(entries.some(entry => entry.customType === "omp-turn-timestamps.tool")).toBe(false);
-		} finally {
-			Date.now = originalNow;
-		}
-	});
-
-	test("can show tool timing while hiding turn timing", async () => {
-		clearToolCardTimingsForTests();
-		const originalNow = Date.now;
-		const start = new Date(2026, 9, 3, 22, 5, 0).getTime();
-		let now = start;
-		Date.now = () => now;
-
-		try {
-			const { handlers } = createHarness({ showTurnTiming: false, showToolTiming: true });
-			await handlers.get("turn_start")?.({ type: "turn_start", turnIndex: 2, timestamp: start }, ctx);
-			await handlers.get("message_end")?.(
-				{ type: "message_end", message: assistantWithTools("call") },
-				ctx,
-			);
-			now += 50;
-			await handlers.get("tool_call")?.({ type: "tool_call", toolCallId: "call", toolName: "read", input: {} }, ctx);
+			await h.call("b");
+			await h.call("child", "a");
+			await h.result("child", "a");
 			now += 100;
-			await handlers.get("tool_result")?.({
-				type: "tool_result",
-				toolCallId: "call",
-				toolName: "read",
-				input: {},
-				content: [],
-				isError: false,
-			});
-
-			expect(getToolCardTimingForTests("call")).toEqual({
-				tool: { startedAtMs: start + 50, completedAtMs: start + 150 },
-				toolDisplay: { showMilliseconds: true, showDuration: false },
-			});
-		} finally {
-			Date.now = originalNow;
-		}
+			await h.result("b");
+			now += 350;
+			await h.result("a");
+			now += 100;
+			await h.end();
+			expect(h.present(tool("b"))).toEqual({ compact: { rows: ["◷ tool 2026-10-03 21:47:12.050–21:47:12.150"] } });
+			expect(h.present(tool("a"))).toEqual({ compact: { rows: ["◷ 2026-10-03", "turn 21:47:12–21:47:12 (500ms)", "tool 21:47:12.000–21:47:12.500"] } });
+			expect(h.present(tool("child"))).toBeUndefined();
+			expect(h.refreshes.flat()).toContain("a");
+			expect(h.entries.at(-1)).toEqual({ customType: "omp-turn-timestamps.turn", data: { turnIndex: 1, startedAt: iso(start), completedAt: iso(start + 500), elapsedMs: 500, displayToolCallId: "a" } });
+		} finally { Date.now = originalNow; }
 	});
 
-	test("propagates tool precision and duration display options", async () => {
-		clearToolCardTimingsForTests();
+	test("only presents enabled timing and leaves untimed turns as metadata", async () => {
 		const originalNow = Date.now;
-		const start = new Date(2026, 9, 3, 22, 7, 0).getTime();
-		let now = start;
-		Date.now = () => now;
-
+		Date.now = () => start + 1000;
 		try {
-			const { handlers, entries } = createHarness({
-				showTurnTiming: false,
-				showToolTiming: true,
-				showToolMilliseconds: false,
-				showToolDuration: true,
-			});
-			await handlers.get("turn_start")?.({ type: "turn_start", turnIndex: 3, timestamp: start }, ctx);
-			now += 40;
-			await handlers.get("tool_call")?.({ type: "tool_call", toolCallId: "display", toolName: "bash", input: {} }, ctx);
-			now += 160;
-			await handlers.get("tool_result")?.({
-				type: "tool_result",
-				toolCallId: "display",
-				toolName: "bash",
-				input: {},
-				content: [],
-				isError: false,
-			});
-
-			expect(getToolCardTimingForTests("display")?.toolDisplay).toEqual({
-				showMilliseconds: false,
-				showDuration: true,
-			});
-			expect(entries[0]?.data.toolDisplay).toEqual({
-				showMilliseconds: false,
-				showDuration: true,
-			});
-		} finally {
-			Date.now = originalNow;
-		}
+			for (const [settings, rows] of [
+				[{}, ["◷ turn 2026-10-03 21:47:12–21:47:13 (1s)"]],
+				[{ showTurnTiming: false, showToolTiming: true, showToolMilliseconds: false, showToolDuration: true }, ["◷ tool 2026-10-03 21:47:13–21:47:13 (0ms)"]],
+				[{ showTurnTiming: false }, undefined],
+			] as const) {
+				const h = harness(settings);
+				await h.start(); await h.call("call"); await h.result("call"); await h.end();
+				expect(h.present(tool("call"))).toEqual(rows ? { compact: { rows } } : undefined);
+			}
+			const h = harness();
+			await h.start(); await h.end();
+			expect(h.entries).toEqual([{ customType: "omp-turn-timestamps.turn", data: { turnIndex: 1, startedAt: iso(start), completedAt: iso(start + 1000), elapsedMs: 1000 } }]);
+			expect(h.refreshes).toEqual([]);
+		} finally { Date.now = originalNow; }
 	});
 
-	test("records no-tool turns as metadata without rendering a standalone card", async () => {
-		clearToolCardTimingsForTests();
-		const originalNow = Date.now;
-		const start = new Date(2026, 9, 3, 22, 10, 0).getTime();
-		let now = start;
-		Date.now = () => now;
-
-		try {
-			const { handlers, sent, entries } = createHarness();
-			await handlers.get("turn_start")?.({ type: "turn_start", turnIndex: 4, timestamp: start }, ctx);
-			now += 2_000;
-			await handlers.get("turn_end")?.(
-				{ type: "turn_end", turnIndex: 4, message: {}, toolResults: [] },
-				ctx,
-			);
-
-			expect(sent).toHaveLength(0);
-			expect(handlers.has("agent_end")).toBe(false);
-			expect(handlers.has("context")).toBe(false);
-			expect(entries).toContainEqual({
-				customType: "omp-turn-timestamps.turn",
-				data: {
-					turnIndex: 4,
-					startedAt: new Date(start).toISOString(),
-					completedAt: new Date(start + 2_000).toISOString(),
-					elapsedMs: 2_000,
-				},
-			});
-		} finally {
-			Date.now = originalNow;
-		}
+	test("restores 0.4 timing records and stops presenting calls absent from the selected branch", async () => {
+		const h = harness();
+		const data = { startedAt: iso(start), completedAt: iso(start + 650) };
+		await h.restore("session_start", [
+			{ type: "custom", customType: "omp-turn-timestamps.tool", data: { ...data, toolCallId: "restored", toolDisplay: { showDuration: true, showMilliseconds: false } } },
+			{ type: "custom", customType: "omp-turn-timestamps.turn", data: { ...data, displayToolCallId: "restored" } },
+		]);
+		expect(h.present(tool("restored"))).toEqual({ compact: { rows: ["◷ 2026-10-03", "turn 21:47:12–21:47:12 (650ms)", "tool 21:47:12–21:47:12 (650ms)"] } });
+		expect(h.present({ type: "message", id: "restored", message: { role: "custom", customType: "other", content: "keep", display: true, timestamp: start } })).toBeUndefined();
+		expect(h.present(tool("other"))).toBeUndefined();
+		await h.restore("session_tree", []);
+		expect(h.present(tool("restored"))).toBeUndefined();
 	});
-
-	test("hydrates in-card timing from structured session metadata", async () => {
-		clearToolCardTimingsForTests();
-		const { handlers } = createHarness();
-		const toolStart = Date.parse("2026-10-03T12:00:00.100Z");
-		const toolEnd = Date.parse("2026-10-03T12:00:00.600Z");
-		const turnStart = Date.parse("2026-10-03T12:00:00.000Z");
-		const turnEnd = Date.parse("2026-10-03T12:00:01.000Z");
-		const branch = [
-			{
-				type: "custom",
-				customType: "omp-turn-timestamps.tool",
-				data: {
-					turnIndex: 1,
-					toolCallId: "restored",
-					toolName: "bash",
-					startedAt: "2026-10-03T12:00:00.100Z",
-					completedAt: "2026-10-03T12:00:00.600Z",
-					elapsedMs: 500,
-					toolDisplay: { showMilliseconds: false, showDuration: true },
-				},
-			},
-			{
-				type: "custom",
-				customType: "omp-turn-timestamps.turn",
-				data: {
-					turnIndex: 1,
-					startedAt: "2026-10-03T12:00:00.000Z",
-					completedAt: "2026-10-03T12:00:01.000Z",
-					elapsedMs: 1000,
-					displayToolCallId: "restored",
-				},
-			},
-		];
-
-		await handlers.get("session_start")?.(
-			{ type: "session_start" },
-			{ cwd: "/tmp", mode: "rpc", sessionManager: { getBranch: () => branch } },
-		);
-
-		expect(getToolCardTimingForTests("restored")).toEqual({
-			tool: { startedAtMs: toolStart, completedAtMs: toolEnd },
-			turn: { startedAtMs: turnStart, completedAtMs: turnEnd },
-			toolDisplay: { showMilliseconds: false, showDuration: true },
-		});
-	});
-
 });

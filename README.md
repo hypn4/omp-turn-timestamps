@@ -2,27 +2,20 @@
 
 A native [Oh My Pi](https://omp.sh) plugin that records timing at the OMP turn boundary and can optionally record each tool execution from `tool_call` to `tool_result`.
 
-Timing is added to OMP's existing tool cards instead of creating a separate card. At normal widths it stays compact:
+On OMP 19.4.9, the plugin uses the public transcript presenter to add timing rows to a compact tool summary:
 
 ```text
 Bash  printf 'hello\n'
-  …
-  ◷ 2026-10-03 · turn 21:47:10–21:47:12 (2s) · tool 21:47:12.103–21:47:12.792
-  ⟨Wall: 0.69s | Timeout: 300s⟩
-```
-
-When the pane gets narrower, the presentation layer automatically reflows at semantic boundaries instead of truncating timestamps:
-
-```text
-  ◷ 2026-10-03 · turn 21:47:10–21:47:12 (2s)
+  ◷ 2026-10-03
+  turn 21:47:10–21:47:12 (2s)
   tool 21:47:12.103–21:47:12.792
 ```
 
-At very narrow widths it can expand to separate date, turn, and tool rows; if even one semantic row is too wide, that row word-wraps and finally hard-wraps rather than losing the end of the timestamp.
+Expand the card to see OMP's original detailed output (`Ctrl+O` in the terminal). Calls without timing keep their normal presentation.
 
 `showTurnTiming` is enabled by default. On a tool-bearing turn, the turn range and its elapsed time are attached to the last completed tool card. `showToolTiming` is optional and adds the tool's absolute start/end clock to that tool's own card. OMP already renders the tool elapsed duration, so the plugin deliberately does not repeat the tool duration unless `showToolDuration` is enabled.
 
-The plugin patches only the presentation layer. It does not modify the actual tool output or inject timing text into provider context. If a turn has no tool card, its timing is recorded as session metadata only; the plugin deliberately renders no standalone timing card.
+The presenter changes only the display. It does not modify tool output or inject timing into model context. If a turn has no tool card, its timing is recorded as session metadata only.
 
 Structured timing records are also stored as session metadata and are used to restore in-card timing after session resume:
 
@@ -37,7 +30,13 @@ Install directly from GitHub:
 omp plugin install github:hypn4/omp-turn-timestamps
 ```
 
-Restart OMP sessions that were already running before the plugin was installed or upgraded. New sessions discover installed plugins automatically.
+Enable OMP's transcript presenters to show the timing rows (this setting applies to all installed presenters). When it is off, the plugin still records timing metadata.
+
+```bash
+omp config set extensionRenderers.transcriptPresenters true
+```
+
+Restart OMP sessions that were already running before installing or upgrading the plugin. Version 0.5 targets OMP 19.4.9; older hosts without `registerTranscriptPresenter` need v0.4.2.
 
 ## Configuration
 
